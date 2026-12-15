@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Skydive Pro</string>
+    <string name="accessibility_service_label">Skydive Pro Control Engine</string>
+    <string name="accessibility_service_description">Lets Skydive Pro read live UI elements and perform taps, swipes, and text input on your command, with built-in banking/payment safety guards.</string>
+</resources>
