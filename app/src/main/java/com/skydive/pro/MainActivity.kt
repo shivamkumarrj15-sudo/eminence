@@ -110,7 +110,7 @@ private fun SkydiveDashboard() {
     val prefs = remember { context.getSharedPreferences("skydive_prefs", Context.MODE_PRIVATE) }
     var apiKey by remember { mutableStateOf(prefs.getString("api_key", "") ?: "") }
     var modelId by remember {
-        mutableStateOf(prefs.getString("model_id", "models/gemini-3.8-live") ?: "models/gemini-3.8-live")
+        mutableStateOf(prefs.getString("model_id", "models/gemini-4-live") ?: "models/gemini-4-live")
     }
     var showApiKey by remember { mutableStateOf(false) }
     var textCommand by remember { mutableStateOf("") }

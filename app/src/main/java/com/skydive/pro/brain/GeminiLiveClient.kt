@@ -11,6 +11,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
@@ -52,6 +53,7 @@ class GeminiLiveClient(
             request,
             object : WebSocketListener() {
                 override fun onOpen(ws: WebSocket, response: Response) {
+                    AgentStateHub.log("Brain", "WebSocket open, sending setup...")
                     val setupPayload = buildSetupJson(cleanModel, screenWidth, screenHeight)
                     ws.send(setupPayload.toString())
                 }
@@ -60,15 +62,26 @@ class GeminiLiveClient(
                     handleServerMessage(text)
                 }
 
+                override fun onMessage(ws: WebSocket, bytes: ByteString) {
+                    handleServerMessage(bytes.utf8())
+                }
+
                 override fun onClosing(ws: WebSocket, code: Int, reason: String) {
                     AgentStateHub.log("Brain", "Session closing ($code): $reason", isWarning = true)
                     setupCompleted = false
                 }
 
+                override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                    AgentStateHub.setStatus(AgentStatus.IDLE, "Closed ($code)")
+                    AgentStateHub.log("Brain", "Session closed ($code): $reason", isWarning = true)
+                    setupCompleted = false
+                }
+
                 override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                     setupCompleted = false
+                    val httpInfo = response?.let { "HTTP ${it.code}" } ?: "No HTTP response"
                     AgentStateHub.setStatus(AgentStatus.ERROR, "Connection error")
-                    AgentStateHub.log("Brain", "WebSocket failed: ${t.message}", isWarning = true)
+                    AgentStateHub.log("Brain", "WebSocket failed ($httpInfo): ${t.message}", isWarning = true)
                 }
             }
         )

@@ -107,7 +107,7 @@ class SkydiveAgentService : Service() {
 
     private fun handleStart(intent: Intent) {
         val apiKey = intent.getStringExtra(EXTRA_API_KEY).orEmpty()
-        val model = intent.getStringExtra(EXTRA_MODEL).orEmpty().ifBlank { "models/gemini-3.8-live" }
+        val model = intent.getStringExtra(EXTRA_MODEL).orEmpty().ifBlank { "models/gemini-4-live" }
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
         val projectionData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(EXTRA_PROJECTION_DATA, Intent::class.java)
