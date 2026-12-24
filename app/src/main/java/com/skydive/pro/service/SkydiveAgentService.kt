@@ -19,6 +19,7 @@ import com.skydive.pro.brain.VoiceSessionManager
 import com.skydive.pro.state.AgentStateHub
 import com.skydive.pro.state.AgentStatus
 import com.skydive.pro.state.AiProvider
+import com.skydive.pro.state.OperatingMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
