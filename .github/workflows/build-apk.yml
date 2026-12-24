@@ -36,7 +36,7 @@ jobs:
           EXIT_CODE=$?
           cat build.log
           if [ $EXIT_CODE -ne 0 ]; then
-            grep -E "^e: |FAILURE:|What went wrong:|Execution failed" build.log | head -n 15 | while IFS= read -r line; do
+            grep -iE "e:|error:|failed|exception|what went wrong" build.log | head -n 12 | while IFS= read -r line; do
               echo "::error::$line"
             done
             exit $EXIT_CODE
