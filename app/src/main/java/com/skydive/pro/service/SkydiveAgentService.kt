@@ -13,41 +13,49 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.skydive.pro.MainActivity
-import com.skydive.pro.brain.AudioIoManager
-import com.skydive.pro.brain.GeminiLiveClient
-import com.skydive.pro.brain.IntentAccelerator
-import com.skydive.pro.brain.SafetyGuard
+import com.skydive.pro.brain.FreefallCommandRunner
+import com.skydive.pro.brain.FreefallPlannerClient
+import com.skydive.pro.brain.VoiceSessionManager
 import com.skydive.pro.state.AgentStateHub
 import com.skydive.pro.state.AgentStatus
-import com.skydive.pro.state.AnnotationTarget
+import com.skydive.pro.state.AiProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import org.json.JSONObject
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /**
- * Foreground orchestrator connecting live screen capture, full-duplex voice,
- * Gemini Live WebSocket brain, Accessibility gestures, and Safety Guard.
+ * Foreground orchestrator modeled on walidboulanouar/freefall:
+ * - Captures screen frames + indexed #N Accessibility tree
+ * - Runs 1ms instant commands locally when matched
+ * - Otherwise plans multi-step command lines via selected AI provider (Gemini/OpenAI/OpenRouter/Demo)
+ * - Supports hands-free floating Voice input & TTS spoken feedback
  */
 class SkydiveAgentService : Service() {
 
     companion object {
-        private const val CHANNEL_ID = "skydive_agent_channel"
+        private const val CHANNEL_ID = "freefall_mobile_channel"
         private const val NOTIFICATION_ID = 7001
 
         private const val ACTION_START = "com.skydive.pro.action.START"
         private const val ACTION_STOP = "com.skydive.pro.action.STOP"
-        private const val ACTION_TEXT_COMMAND = "com.skydive.pro.action.TEXT_COMMAND"
+        private const val ACTION_RUN_TASK = "com.skydive.pro.action.RUN_TASK"
+        private const val ACTION_VOICE_LISTEN = "com.skydive.pro.action.VOICE_LISTEN"
 
+        private const val EXTRA_PROVIDER = "provider"
         private const val EXTRA_API_KEY = "api_key"
         private const val EXTRA_MODEL = "model"
         private const val EXTRA_RESULT_CODE = "result_code"
         private const val EXTRA_PROJECTION_DATA = "projection_data"
-        private const val EXTRA_COMMAND_TEXT = "command_text"
+        private const val EXTRA_TASK_TEXT = "task_text"
 
         fun startSession(
             context: Context,
+            provider: AiProvider,
             apiKey: String,
             model: String,
             projectionResultCode: Int,
@@ -55,6 +63,7 @@ class SkydiveAgentService : Service() {
         ) {
             val intent = Intent(context, SkydiveAgentService::class.java).apply {
                 action = ACTION_START
+                putExtra(EXTRA_PROVIDER, provider.name)
                 putExtra(EXTRA_API_KEY, apiKey)
                 putExtra(EXTRA_MODEL, model)
                 putExtra(EXTRA_RESULT_CODE, projectionResultCode)
@@ -67,10 +76,17 @@ class SkydiveAgentService : Service() {
             }
         }
 
-        fun sendTextCommand(context: Context, text: String) {
+        fun runTask(context: Context, text: String) {
             val intent = Intent(context, SkydiveAgentService::class.java).apply {
-                action = ACTION_TEXT_COMMAND
-                putExtra(EXTRA_COMMAND_TEXT, text)
+                action = ACTION_RUN_TASK
+                putExtra(EXTRA_TASK_TEXT, text)
+            }
+            context.startService(intent)
+        }
+
+        fun triggerVoiceInput(context: Context) {
+            val intent = Intent(context, SkydiveAgentService::class.java).apply {
+                action = ACTION_VOICE_LISTEN
             }
             context.startService(intent)
         }
@@ -84,9 +100,18 @@ class SkydiveAgentService : Service() {
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var liveClient: GeminiLiveClient? = null
-    private var audioIo: AudioIoManager? = null
     private var screenCapture: ScreenCaptureManager? = null
+    private var voiceManager: VoiceSessionManager? = null
+    private var activeTaskJob: Job? = null
+
+    @Volatile
+    private var currentProvider: AiProvider = AiProvider.GEMINI
+
+    @Volatile
+    private var currentApiKey: String = ""
+
+    @Volatile
+    private var currentModel: String = AiProvider.GEMINI.defaultModel
 
     override fun onCreate() {
         super.onCreate()
@@ -96,9 +121,12 @@ class SkydiveAgentService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> handleStart(intent)
-            ACTION_TEXT_COMMAND -> {
-                val cmd = intent.getStringExtra(EXTRA_COMMAND_TEXT).orEmpty()
-                liveClient?.sendTextCommand(cmd)
+            ACTION_RUN_TASK -> {
+                val task = intent.getStringExtra(EXTRA_TASK_TEXT).orEmpty().trim()
+                if (task.isNotEmpty()) launchTaskLoop(task)
+            }
+            ACTION_VOICE_LISTEN -> {
+                voiceManager?.startListening()
             }
             ACTION_STOP -> stopAllAndSelf()
         }
@@ -106,8 +134,11 @@ class SkydiveAgentService : Service() {
     }
 
     private fun handleStart(intent: Intent) {
-        val apiKey = intent.getStringExtra(EXTRA_API_KEY).orEmpty()
-        val model = intent.getStringExtra(EXTRA_MODEL).orEmpty().ifBlank { "models/gemini-4-live" }
+        val providerName = intent.getStringExtra(EXTRA_PROVIDER).orEmpty()
+        currentProvider = runCatching { AiProvider.valueOf(providerName) }.getOrDefault(AiProvider.GEMINI)
+        currentApiKey = intent.getStringExtra(EXTRA_API_KEY).orEmpty()
+        currentModel = intent.getStringExtra(EXTRA_MODEL).orEmpty().ifBlank { currentProvider.defaultModel }
+
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
         val projectionData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(EXTRA_PROJECTION_DATA, Intent::class.java)
@@ -116,153 +147,117 @@ class SkydiveAgentService : Service() {
             intent.getParcelableExtra(EXTRA_PROJECTION_DATA)
         }
 
-        if (apiKey.isBlank() || resultCode != Activity.RESULT_OK || projectionData == null) {
-            AgentStateHub.log("Agent", "Missing API key or Screen Capture permission", isWarning = true)
+        if (resultCode != Activity.RESULT_OK || projectionData == null) {
+            AgentStateHub.log("Agent", "Screen Capture permission missing", isWarning = true)
             stopSelf()
             return
         }
 
-        startForegroundWithType(buildNotification("Skydive Pro active — tap STOP to pause"))
+        startForegroundWithType(buildNotification("Freefall Mobile active — tap TALK or STOP"))
         AgentStateHub.setSessionRunning(true)
+        AgentStateHub.setProvider(currentProvider)
+        AgentStateHub.setStatus(AgentStatus.LISTENING, "Ready (Tap TALK)")
+        AgentStateHub.log("Agent", "Started with ${currentProvider.displayName} ($currentModel)")
+
+        screenCapture = ScreenCaptureManager(this).apply {
+            start(resultCode, projectionData)
+        }
+
+        voiceManager = VoiceSessionManager(this) { spokenText ->
+            launchTaskLoop(spokenText)
+        }.apply {
+            init()
+        }
 
         if (android.provider.Settings.canDrawOverlays(this)) {
             startService(Intent(this, SkydiveOverlayService::class.java))
         }
-
-        val metrics = resources.displayMetrics
-        val client = GeminiLiveClient(
-            scope = serviceScope,
-            onReady = {
-                audioIo?.start()
-                screenCapture?.start(resultCode, projectionData)
-            },
-            onAudioOutput = { pcm24k ->
-                audioIo?.playPcm24k(pcm24k)
-            },
-            onInterrupted = {
-                audioIo?.clearPlaybackOnBargeIn()
-            },
-            onToolCall = { _, name, args ->
-                executeTool(name, args)
-            }
-        )
-        liveClient = client
-
-        audioIo = AudioIoManager(serviceScope) { pcm16k ->
-            client.sendAudioChunk(pcm16k)
-        }
-
-        screenCapture = ScreenCaptureManager(this) { jpegBytes ->
-            client.sendScreenFrame(jpegBytes)
-        }
-
-        client.connect(apiKey, model, metrics.widthPixels, metrics.heightPixels)
     }
 
-    private suspend fun executeTool(name: String, args: JSONObject): String {
-        val a11y = SkydiveAccessibilityService.instance
-        val uiSummary = a11y?.dumpUiTreeSummary() ?: ""
-        val currentPkg = AgentStateHub.state.value.currentPackage
+    private fun launchTaskLoop(userTask: String) {
+        activeTaskJob?.cancel()
+        voiceManager?.stopSpeaking()
+        AgentStateHub.log("Task", userTask)
 
-        // Proactive guard before physical touch/type actions
-        if (name in setOf("tap_screen", "tap_element", "type_text", "swipe_screen")) {
-            val allowed = SafetyGuard.checkAndConfirmIfSensitive(
-                actionName = name,
-                actionDetail = args.toString(),
-                currentPackage = currentPkg,
-                uiSummary = uiSummary
+        activeTaskJob = serviceScope.launch {
+            val mode = AgentStateHub.state.value.mode
+
+            // 1. Try Freefall's 1ms local instant command path first
+            val instantResult = FreefallCommandRunner.tryInstantCommand(
+                context = this@SkydiveAgentService,
+                rawInput = userTask,
+                mode = mode,
+                onSpeak = { voiceManager?.speak(it) }
             )
-            if (!allowed) {
-                AgentStateHub.setStatus(AgentStatus.LISTENING, "Listening")
-                return "Action blocked by SafetyGuard on sensitive screen."
+            if (instantResult != null) {
+                AgentStateHub.setStatus(AgentStatus.LISTENING, "Ready (Tap TALK)")
+                return@launch
             }
-        }
 
-        AgentStateHub.setStatus(AgentStatus.ACTING, "Acting: $name")
-        val result = when (name) {
-            "get_ui_tree" -> {
-                if (a11y == null) "Error: Accessibility Service is not enabled."
-                else uiSummary
-            }
-            "tap_element" -> {
-                val query = args.optString("query")
-                val ok = a11y?.findAndTapByText(query) ?: false
-                AgentStateHub.log("Action", "tap_element(\"$query\") -> $ok")
-                if (ok) "Tapped element matching '$query'" else "Element '$query' not found or Accessibility off"
-            }
-            "tap_screen" -> {
-                val x = args.optDouble("x", 0.0).toFloat()
-                val y = args.optDouble("y", 0.0).toFloat()
-                val ok = a11y?.tap(x, y) ?: false
-                AgentStateHub.log("Action", "tap(${x.toInt()}, ${y.toInt()}) -> $ok")
-                if (ok) "Tapped ($x, $y)" else "Tap failed (check Accessibility Service)"
-            }
-            "swipe_screen" -> {
-                val x1 = args.optDouble("x1", 0.0).toFloat()
-                val y1 = args.optDouble("y1", 0.0).toFloat()
-                val x2 = args.optDouble("x2", 0.0).toFloat()
-                val y2 = args.optDouble("y2", 0.0).toFloat()
-                val dur = args.optLong("duration_ms", 300L)
-                val ok = a11y?.swipe(x1, y1, x2, y2, dur) ?: false
-                AgentStateHub.log("Action", "swipe -> $ok")
-                if (ok) "Swiped successfully" else "Swipe failed"
-            }
-            "type_text" -> {
-                val text = args.optString("text")
-                val ok = a11y?.typeText(text) ?: false
-                AgentStateHub.log("Action", "type_text(${text.take(20)}) -> $ok")
-                if (ok) "Typed text into focused field" else "No editable input field focused"
-            }
-            "system_action" -> {
-                val action = args.optString("action")
-                val ok = a11y?.performSystemOrScroll(action) ?: false
-                AgentStateHub.log("Action", "system_action($action) -> $ok")
-                if (ok) "Executed $action" else "Failed $action"
-            }
-            "launch_app" -> {
-                val appName = args.optString("app_name")
-                val res = IntentAccelerator.launchApp(this, appName)
-                AgentStateHub.log("Intent", res)
-                res
-            }
-            "open_url" -> {
-                val url = args.optString("url")
-                val res = IntentAccelerator.openUrl(this, url)
-                AgentStateHub.log("Intent", res)
-                res
-            }
-            "annotate_screen" -> {
-                val x = args.optDouble("x", 360.0).toFloat()
-                val y = args.optDouble("y", 640.0).toFloat()
-                val label = args.optString("label", "Tap here")
-                val dur = args.optLong("duration_ms", 3500L).coerceIn(800L, 10_000L)
-                AgentStateHub.setStatus(AgentStatus.TEACHING, "Teaching: $label")
-                AgentStateHub.setAnnotation(
-                    AnnotationTarget(
-                        x = x,
-                        y = y,
-                        radius = 74f,
-                        label = label,
-                        expiresAtMs = System.currentTimeMillis() + dur
-                    )
+            // 2. Multi-step Vision + Indexed UI Tree planning loop
+            val history = mutableListOf<String>()
+            val metrics = resources.displayMetrics
+            val maxSteps = 6
+
+            for (step in 0 until maxSteps) {
+                if (!isActive) break
+                val activeMode = AgentStateHub.state.value.mode
+                AgentStateHub.setStatus(AgentStatus.THINKING, "Thinking (${step + 1}/$maxSteps)")
+
+                val a11y = SkydiveAccessibilityService.instance
+                val uiSummary = a11y?.dumpIndexedUiSummary()?.first ?: "Accessibility disabled."
+                val frameBytes = screenCapture?.getLatestFrame()
+
+                val planResult = FreefallPlannerClient.planNextCommands(
+                    provider = currentProvider,
+                    apiKey = currentApiKey,
+                    modelId = currentModel,
+                    mode = activeMode,
+                    userTask = userTask,
+                    stepIndex = step,
+                    historySummary = history.takeLast(8).joinToString("\n"),
+                    uiTreeSummary = uiSummary,
+                    screenWidth = metrics.widthPixels,
+                    screenHeight = metrics.heightPixels,
+                    jpegBytes = frameBytes
                 )
-                AgentStateHub.log("Teach", "Highlighted ($x, $y): $label")
-                "Displayed teaching annotation '$label' at ($x, $y)"
-            }
-            else -> "Unknown tool: $name"
-        }
 
-        if (name != "annotate_screen") {
-            AgentStateHub.setStatus(AgentStatus.LISTENING, "Listening")
+                val planText = planResult.getOrElse { err ->
+                    AgentStateHub.setStatus(AgentStatus.ERROR, "API Error")
+                    AgentStateHub.log("Brain", err.message ?: "Unknown planner error", isWarning = true)
+                    voiceManager?.speak("Connection error. Check feed.")
+                    return@launch
+                }
+
+                val outcome = FreefallCommandRunner.executeCommandBlock(
+                    context = this@SkydiveAgentService,
+                    rawResponse = planText,
+                    mode = activeMode,
+                    uiSummary = uiSummary,
+                    onSpeak = { voiceManager?.speak(it) },
+                    isCancelled = { !isActive }
+                )
+                history.addAll(outcome.executedLog)
+
+                if (outcome.isDone || activeMode != OperatingMode.DRIVE) {
+                    break
+                }
+
+                delay(650L)
+            }
+
+            if (AgentStateHub.state.value.status != AgentStatus.ERROR) {
+                AgentStateHub.setStatus(AgentStatus.LISTENING, "Ready (Tap TALK)")
+            }
         }
-        return result
     }
 
     private fun stopAllAndSelf() {
-        AgentStateHub.log("Agent", "Emergency Stop / Session ended")
+        activeTaskJob?.cancel()
+        activeTaskJob = null
+        AgentStateHub.log("Agent", "Session stopped")
         screenCapture?.stop()
-        audioIo?.stop()
-        liveClient?.disconnect()
+        voiceManager?.destroy()
         AgentStateHub.setAnnotation(null)
         AgentStateHub.setGuardPrompt(null)
         AgentStateHub.setSessionRunning(false)
@@ -301,7 +296,7 @@ class SkydiveAgentService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Skydive Pro")
+            .setContentTitle("Freefall Mobile")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(openIntent)
@@ -314,7 +309,7 @@ class SkydiveAgentService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Skydive Pro Live Agent",
+                "Freefall Mobile Agent",
                 NotificationManager.IMPORTANCE_LOW
             )
             val manager = getSystemService(NotificationManager::class.java)
@@ -323,9 +318,9 @@ class SkydiveAgentService : Service() {
     }
 
     override fun onDestroy() {
+        activeTaskJob?.cancel()
         screenCapture?.stop()
-        audioIo?.stop()
-        liveClient?.disconnect()
+        voiceManager?.destroy()
         serviceScope.cancel()
         super.onDestroy()
     }

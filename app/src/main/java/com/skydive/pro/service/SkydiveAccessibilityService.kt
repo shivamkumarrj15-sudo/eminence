@@ -9,12 +9,14 @@ import android.util.DisplayMetrics
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.skydive.pro.state.AgentStateHub
+import com.skydive.pro.state.IndexedUiElement
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Hybrid UI-tree + coordinate gesture engine for Android.
- * Combines live AccessibilityNodeInfo inspection with fluid gesture dispatch.
+ * Freefall-style hybrid UI-tree + gesture engine for Android.
+ * Indexes visible elements as #0, #1, #2... (redacting password field values)
+ * so the planner can target elements reliably without guessing pixels.
  */
 class SkydiveAccessibilityService : AccessibilityService() {
 
@@ -23,6 +25,9 @@ class SkydiveAccessibilityService : AccessibilityService() {
         var instance: SkydiveAccessibilityService? = null
             private set
     }
+
+    @Volatile
+    private var lastIndexedElements: List<IndexedUiElement> = emptyList()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -50,57 +55,75 @@ class SkydiveAccessibilityService : AccessibilityService() {
 
     fun getScreenMetrics(): DisplayMetrics = resources.displayMetrics
 
+    fun getElementByIndex(index: Int): IndexedUiElement? {
+        return lastIndexedElements.firstOrNull { it.index == index }
+    }
+
     /**
-     * Produces a compact, token-efficient summary of interactive/visible UI elements
-     * along with screen dimensions and exact tap centers.
+     * Captures a numbered #N list of interactive/visible UI elements,
+     * never exposing password field values (matches Freefall safety rules).
      */
-    fun dumpUiTreeSummary(maxNodes: Int = 60): String {
-        val root = rootInActiveWindow ?: return "No active window accessible."
+    fun dumpIndexedUiSummary(maxNodes: Int = 65): Pair<String, List<IndexedUiElement>> {
+        val root = rootInActiveWindow ?: return ("No active window accessible." to emptyList())
         val metrics = getScreenMetrics()
+        val elements = mutableListOf<IndexedUiElement>()
+        collectNodes(root, elements, maxNodes)
+        lastIndexedElements = elements
+
         val sb = StringBuilder()
         sb.append("Screen: ${metrics.widthPixels}x${metrics.heightPixels}, ")
         sb.append("Package: ${root.packageName ?: "unknown"}\n")
 
-        val nodes = mutableListOf<String>()
-        collectNodes(root, nodes, maxNodes)
-        if (nodes.isEmpty()) {
-            sb.append("Visible UI nodes: none\n")
+        if (elements.isEmpty()) {
+            sb.append("Elements: none\n")
         } else {
-            nodes.forEachIndexed { index, line ->
-                sb.append("[$index] $line\n")
+            elements.forEach { el ->
+                val flags = buildList {
+                    if (el.isClickable) add("click")
+                    if (el.isEditable) add("edit")
+                    if (el.isScrollable) add("scroll")
+                    if (el.isPassword) add("password")
+                }.joinToString(",")
+                sb.append("#${el.index} ${el.label} [$flags] (${el.centerX},${el.centerY})\n")
             }
         }
-        return sb.toString()
+        return sb.toString() to elements
     }
 
     private fun collectNodes(
         node: AccessibilityNodeInfo?,
-        out: MutableList<String>,
+        out: MutableList<IndexedUiElement>,
         maxNodes: Int
     ) {
         if (node == null || out.size >= maxNodes) return
 
-        val text = node.text?.toString()?.trim().orEmpty()
+        val isPassword = node.isPassword
+        val rawText = if (isPassword) "[redacted]" else node.text?.toString()?.trim().orEmpty()
         val desc = node.contentDescription?.toString()?.trim().orEmpty()
         val isInteractive = node.isClickable || node.isEditable || node.isScrollable
 
-        if (node.isVisibleToUser && (isInteractive || text.isNotEmpty() || desc.isNotEmpty())) {
+        if (node.isVisibleToUser && (isInteractive || rawText.isNotEmpty() || desc.isNotEmpty())) {
             val rect = Rect()
             node.getBoundsInScreen(rect)
-            if (rect.width() > 0 && rect.height() > 0) {
-                val flags = buildList {
-                    if (node.isClickable) add("click")
-                    if (node.isEditable) add("edit")
-                    if (node.isScrollable) add("scroll")
-                }.joinToString(",")
-
+            if (rect.width() > 4 && rect.height() > 4) {
                 val label = when {
-                    text.isNotEmpty() -> "\"${text.take(40)}\""
-                    desc.isNotEmpty() -> "desc=\"${desc.take(40)}\""
-                    else -> node.viewIdResourceName?.substringAfterLast('/') ?: "node"
+                    rawText.isNotEmpty() -> "\"${rawText.take(45)}\""
+                    desc.isNotEmpty() -> "desc=\"${desc.take(45)}\""
+                    else -> node.viewIdResourceName?.substringAfterLast('/') ?: "element"
                 }
 
-                out.add("$label ($flags) center=(${rect.centerX()},${rect.centerY()})")
+                out.add(
+                    IndexedUiElement(
+                        index = out.size,
+                        label = label,
+                        centerX = rect.centerX(),
+                        centerY = rect.centerY(),
+                        isClickable = node.isClickable,
+                        isEditable = node.isEditable,
+                        isScrollable = node.isScrollable,
+                        isPassword = isPassword
+                    )
+                )
             }
         }
 
@@ -110,6 +133,11 @@ class SkydiveAccessibilityService : AccessibilityService() {
         }
     }
 
+    suspend fun tapElementIndex(index: Int): Boolean {
+        val el = getElementByIndex(index) ?: return false
+        return tap(el.centerX.toFloat(), el.centerY.toFloat())
+    }
+
     suspend fun tap(x: Float, y: Float): Boolean {
         val metrics = getScreenMetrics()
         val clampedX = x.coerceIn(1f, (metrics.widthPixels - 1).toFloat())
@@ -117,7 +145,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
 
         val path = Path().apply { moveTo(clampedX, clampedY) }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 60L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 65L))
             .build()
         return dispatchGestureAwait(gesture)
     }
@@ -166,7 +194,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
 
     private fun findNodeMatching(node: AccessibilityNodeInfo?, query: String): AccessibilityNodeInfo? {
         if (node == null || query.isEmpty()) return null
-        val text = node.text?.toString()?.lowercase().orEmpty()
+        val text = if (node.isPassword) "" else node.text?.toString()?.lowercase().orEmpty()
         val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
         if (node.isVisibleToUser && (text.contains(query) || desc.contains(query))) {
             return node
@@ -178,11 +206,29 @@ class SkydiveAccessibilityService : AccessibilityService() {
         return null
     }
 
+    suspend fun typeIntoElementOrFocused(index: Int?, text: String): Boolean {
+        if (index != null) {
+            val el = getElementByIndex(index) ?: return false
+            if (el.isPassword) {
+                AgentStateHub.log("Guard", "Refused typing into password field #$index", isWarning = true)
+                return false
+            }
+            tap(el.centerX.toFloat(), el.centerY.toFloat())
+            kotlinx.coroutines.delay(180L)
+        }
+        return typeText(text)
+    }
+
     fun typeText(text: String): Boolean {
         val root = rootInActiveWindow ?: return false
         val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             ?: findFirstEditable(root)
             ?: return false
+
+        if (target.isPassword) {
+            AgentStateHub.log("Guard", "Refused typing into password field", isWarning = true)
+            return false
+        }
 
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)

@@ -7,9 +7,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Proactive mobile safety guard.
- * Blocks autonomous taps/typing on banking, UPI, password, or destructive screens
- * unless explicitly approved by the user via the floating confirmation card.
+ * Freefall-grade Safety Gate for Android.
+ * Always pauses and asks before payments/UPI, logins/OTP/passwords, deletes, or irreversible sends.
  */
 object SafetyGuard {
 
@@ -18,8 +17,7 @@ object SafetyGuard {
         "com.phonepe.app",
         "net.one97.paytm",
         "in.org.npci.upiapp", // BHIM
-        "com.paypal.android.p2pmobile",
-        "com.whatsapp.w4b"
+        "com.paypal.android.p2pmobile"
     )
 
     private val sensitiveKeywords = listOf(
@@ -32,35 +30,49 @@ object SafetyGuard {
         "confirm payment",
         "transfer money",
         "bank transfer",
+        "place order",
+        "buy now",
+        "checkout",
         "enter otp",
         "factory reset",
         "erase all data",
         "delete account",
-        "uninstall"
+        "uninstall",
+        "delete permanently"
+    )
+
+    private val sensitiveActionTargets = listOf(
+        "pay", "send", "delete", "remove", "uninstall", "buy", "order", "confirm", "submit"
     )
 
     suspend fun checkAndConfirmIfSensitive(
         actionName: String,
         actionDetail: String,
         currentPackage: String,
-        uiSummary: String
+        uiSummary: String,
+        targetLabel: String = ""
     ): Boolean {
         val pkgLower = currentPackage.lowercase()
         val uiLower = uiSummary.lowercase()
         val detailLower = actionDetail.lowercase()
+        val targetLower = targetLabel.lowercase()
 
         val matchedPackage = sensitivePackages.firstOrNull { pkgLower.contains(it) }
         val matchedKeyword = sensitiveKeywords.firstOrNull { kw ->
             uiLower.contains(kw) || detailLower.contains(kw)
         }
+        val matchedTarget = sensitiveActionTargets.firstOrNull { kw ->
+            targetLower.contains(kw)
+        }
 
-        if (matchedPackage == null && matchedKeyword == null) {
+        if (matchedPackage == null && matchedKeyword == null && matchedTarget == null) {
             return true
         }
 
         val reason = when {
             matchedPackage != null -> "Protected payment/financial app ($matchedPackage)"
-            else -> "Sensitive action/screen detected (\"$matchedKeyword\")"
+            matchedKeyword != null -> "Sensitive screen/action (\"$matchedKeyword\")"
+            else -> "Potentially irreversible action on \"$targetLabel\""
         }
 
         AgentStateHub.setStatus(AgentStatus.GUARDED, "Guard: Approval needed")
@@ -80,7 +92,7 @@ object SafetyGuard {
             AgentStateHub.setGuardPrompt(null)
             AgentStateHub.log("Guard", "Blocked $actionName", isWarning = true)
         } else {
-            AgentStateHub.log("Guard", "User allowed $actionName once")
+            AgentStateHub.log("Guard", "Approved $actionName once")
         }
         return allowed
     }

@@ -15,11 +15,11 @@ import com.skydive.pro.state.AgentStateHub
 import java.io.ByteArrayOutputStream
 
 /**
- * Captures scaled live screen JPEG frames via MediaProjection at adaptive intervals.
+ * Captures scaled live screen JPEG frames via MediaProjection and keeps
+ * the freshest JPEG buffer available for Freefall planning turns.
  */
 class ScreenCaptureManager(
-    private val context: Context,
-    private val onFrameCaptured: (ByteArray) -> Unit
+    private val context: Context
 ) {
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -28,10 +28,12 @@ class ScreenCaptureManager(
     private var captureHandler: Handler? = null
 
     @Volatile
-    private var lastFrameSentMs = 0L
+    private var lastCaptureMs = 0L
 
     @Volatile
-    private var lastFrameSignature = 0L
+    private var latestJpeg: ByteArray? = null
+
+    fun getLatestFrame(): ByteArray? = latestJpeg
 
     fun start(resultCode: Int, data: Intent) {
         stop()
@@ -45,7 +47,7 @@ class ScreenCaptureManager(
         val scale = targetWidth.toFloat() / metrics.widthPixels.coerceAtLeast(1)
         val targetHeight = (metrics.heightPixels * scale).toInt().coerceAtLeast(1)
 
-        captureThread = HandlerThread("SkydiveScreenCapture").apply { start() }
+        captureThread = HandlerThread("FreefallScreenCapture").apply { start() }
         captureHandler = Handler(captureThread!!.looper)
 
         val reader = ImageReader.newInstance(targetWidth, targetHeight, PixelFormat.RGBA_8888, 2)
@@ -55,8 +57,7 @@ class ScreenCaptureManager(
             val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
             try {
                 val now = System.currentTimeMillis()
-                // Throttle frames to ~1.2 FPS max to keep Gemini Live bandwidth responsive
-                if (now - lastFrameSentMs < 850L) return@setOnImageAvailableListener
+                if (now - lastCaptureMs < 450L) return@setOnImageAvailableListener
 
                 val plane = image.planes[0]
                 val buffer = plane.buffer
@@ -74,23 +75,19 @@ class ScreenCaptureManager(
                 val croppedBitmap = Bitmap.createBitmap(paddedBitmap, 0, 0, targetWidth, targetHeight)
                 if (paddedBitmap != croppedBitmap) paddedBitmap.recycle()
 
-                val sig = computeQuickSignature(croppedBitmap)
-                // Send if screen changed OR heartbeat every 4 seconds
-                if (sig != lastFrameSignature || (now - lastFrameSentMs) > 4000L) {
-                    val out = ByteArrayOutputStream()
-                    croppedBitmap.compress(Bitmap.CompressFormat.JPEG, 70, out)
-                    lastFrameSignature = sig
-                    lastFrameSentMs = now
-                    onFrameCaptured(out.toByteArray())
-                }
+                val out = ByteArrayOutputStream()
+                croppedBitmap.compress(Bitmap.CompressFormat.JPEG, 72, out)
                 croppedBitmap.recycle()
+
+                latestJpeg = out.toByteArray()
+                lastCaptureMs = now
             } finally {
                 image.close()
             }
         }, captureHandler)
 
         virtualDisplay = projection.createVirtualDisplay(
-            "SkydiveScreenDisplay",
+            "FreefallScreenDisplay",
             targetWidth,
             targetHeight,
             metrics.densityDpi,
@@ -101,23 +98,7 @@ class ScreenCaptureManager(
         )
 
         AgentStateHub.setScreenCaptureActive(true)
-        AgentStateHub.log("Screen", "Live screen capture started (${targetWidth}x${targetHeight})")
-    }
-
-    private fun computeQuickSignature(bitmap: Bitmap): Long {
-        var hash = 17L
-        val stepX = (bitmap.width / 8).coerceAtLeast(1)
-        val stepY = (bitmap.height / 12).coerceAtLeast(1)
-        var y = 0
-        while (y < bitmap.height) {
-            var x = 0
-            while (x < bitmap.width) {
-                hash = 31L * hash + bitmap.getPixel(x, y)
-                x += stepX
-            }
-            y += stepY
-        }
-        return hash
+        AgentStateHub.log("Screen", "Screen capture active (${targetWidth}x${targetHeight})")
     }
 
     fun stop() {
@@ -130,6 +111,7 @@ class ScreenCaptureManager(
         captureThread?.quitSafely()
         captureThread = null
         captureHandler = null
+        latestJpeg = null
         AgentStateHub.setScreenCaptureActive(false)
     }
 }

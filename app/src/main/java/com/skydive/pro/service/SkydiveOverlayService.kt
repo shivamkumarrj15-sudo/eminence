@@ -24,6 +24,7 @@ import com.skydive.pro.state.AgentStateHub
 import com.skydive.pro.state.AgentStatus
 import com.skydive.pro.state.AnnotationTarget
 import com.skydive.pro.state.GuardPrompt
+import com.skydive.pro.state.OperatingMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,10 +33,10 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /**
- * Floating HUD overlay providing:
- * 1) Draggable JARVIS/Skydive status orb + instant STOP button
- * 2) Click-through Teaching Mode canvas for live on-screen annotations
- * 3) Interactive Safety Guard confirmation card for sensitive actions
+ * Freefall Mobile Floating Companion HUD:
+ * 1) Draggable pill with live status dot, Talk (Mic), Mode toggle (Drive/Guide/Dry-Run), and STOP
+ * 2) Click-through Teaching/Guide overlay canvas for pulsing target rings & callout labels
+ * 3) Interactive Safety Guard card for Allow Once / Block approval
  */
 class SkydiveOverlayService : Service() {
 
@@ -46,6 +47,8 @@ class SkydiveOverlayService : Service() {
     private var hudView: LinearLayout? = null
     private var hudStatusText: TextView? = null
     private var hudDot: View? = null
+    private var micButton: Button? = null
+    private var modeButton: Button? = null
 
     private var annotationView: AnnotationCanvasView? = null
     private var guardView: LinearLayout? = null
@@ -60,7 +63,7 @@ class SkydiveOverlayService : Service() {
 
         serviceScope.launch {
             AgentStateHub.state.collectLatest { uiState ->
-                updateHudAppearance(uiState.status, uiState.statusMessage)
+                updateHudAppearance(uiState.status, uiState.statusMessage, uiState.isListeningVoice, uiState.mode)
                 updateAnnotationOverlay(uiState.annotation)
                 updateGuardCard(uiState.guardPrompt)
             }
@@ -71,17 +74,17 @@ class SkydiveOverlayService : Service() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(24, 14, 20, 14)
+            setPadding(20, 12, 16, 12)
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E60D1526"))
+                setColor(Color.parseColor("#EC0B1220"))
                 cornerRadius = 60f
                 setStroke(2, Color.parseColor("#FF22D3EE"))
             }
         }
 
         val dot = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(24, 24).apply {
-                marginEnd = 16
+            layoutParams = LinearLayout.LayoutParams(20, 20).apply {
+                marginEnd = 12
             }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
@@ -90,24 +93,67 @@ class SkydiveOverlayService : Service() {
         }
 
         val statusLabel = TextView(this).apply {
-            text = "Skydive"
+            text = "Freefall"
             setTextColor(Color.WHITE)
-            textSize = 13f
+            textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
-            maxWidth = 300
+            maxWidth = 220
             maxLines = 1
+        }
+
+        val talkBtn = Button(this).apply {
+            text = "TALK"
+            textSize = 11f
+            setTextColor(Color.parseColor("#FF070B14"))
+            setPadding(18, 4, 18, 4)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                72
+            ).apply {
+                marginStart = 12
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF22D3EE"))
+                cornerRadius = 40f
+            }
+            setOnClickListener {
+                SkydiveAgentService.triggerVoiceInput(this@SkydiveOverlayService)
+            }
+        }
+
+        val modeBtn = Button(this).apply {
+            text = "Drive"
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            setPadding(16, 4, 16, 4)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                72
+            ).apply {
+                marginStart = 8
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF1E293B"))
+                cornerRadius = 40f
+            }
+            setOnClickListener {
+                val modes = OperatingMode.entries
+                val current = AgentStateHub.state.value.mode
+                val next = modes[(modes.indexOf(current) + 1) % modes.size]
+                AgentStateHub.setMode(next)
+            }
         }
 
         val stopButton = Button(this).apply {
             text = "STOP"
             textSize = 11f
             setTextColor(Color.WHITE)
-            setPadding(20, 4, 20, 4)
+            setPadding(16, 4, 16, 4)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                76
+                72
             ).apply {
-                marginStart = 18
+                marginStart = 8
             }
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#FFEF4444"))
@@ -120,6 +166,8 @@ class SkydiveOverlayService : Service() {
 
         container.addView(dot)
         container.addView(statusLabel)
+        container.addView(talkBtn)
+        container.addView(modeBtn)
         container.addView(stopButton)
 
         val params = WindowManager.LayoutParams(
@@ -130,14 +178,16 @@ class SkydiveOverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 32
-            y = 140
+            x = 24
+            y = 120
         }
 
         attachDragListener(container, params)
 
         hudDot = dot
         hudStatusText = statusLabel
+        micButton = talkBtn
+        modeButton = modeBtn
         hudView = container
         windowManager.addView(container, params)
     }
@@ -183,18 +233,30 @@ class SkydiveOverlayService : Service() {
         windowManager.addView(canvasView, params)
     }
 
-    private fun updateHudAppearance(status: AgentStatus, message: String) {
-        val colorHex = when (status) {
-            AgentStatus.IDLE -> "#FF94A3B8"
-            AgentStatus.CONNECTING -> "#FFFACC15"
-            AgentStatus.LISTENING -> "#FF22D3EE"
-            AgentStatus.ACTING -> "#FF4ADE80"
-            AgentStatus.TEACHING -> "#FFA855F7"
-            AgentStatus.GUARDED -> "#FFF97316"
-            AgentStatus.ERROR -> "#FFEF4444"
+    private fun updateHudAppearance(
+        status: AgentStatus,
+        message: String,
+        isListeningVoice: Boolean,
+        mode: OperatingMode
+    ) {
+        val colorHex = when {
+            isListeningVoice -> "#FF22D3EE"
+            status == AgentStatus.IDLE -> "#FF94A3B8"
+            status == AgentStatus.LISTENING -> "#FF22D3EE"
+            status == AgentStatus.THINKING -> "#FFFACC15"
+            status == AgentStatus.ACTING -> "#FF4ADE80"
+            status == AgentStatus.TEACHING -> "#FFA855F7"
+            status == AgentStatus.GUARDED -> "#FFF97316"
+            else -> "#FFEF4444"
         }
         (hudDot?.background as? GradientDrawable)?.setColor(Color.parseColor(colorHex))
-        hudStatusText?.text = message.take(24)
+        hudStatusText?.text = if (isListeningVoice) "Listening..." else message.take(18)
+
+        micButton?.text = if (isListeningVoice) "MIC ON" else "TALK"
+        (micButton?.background as? GradientDrawable)?.setColor(
+            Color.parseColor(if (isListeningVoice) "#FF4ADE80" else "#FF22D3EE")
+        )
+        modeButton?.text = mode.label
     }
 
     private fun updateAnnotationOverlay(target: AnnotationTarget?) {
@@ -226,7 +288,7 @@ class SkydiveOverlayService : Service() {
         }
 
         val title = TextView(this).apply {
-            text = "Safety Guard Paused Action"
+            text = "Freefall Safety Gate"
             setTextColor(Color.parseColor("#FFF97316"))
             textSize = 15f
             typeface = Typeface.DEFAULT_BOLD
